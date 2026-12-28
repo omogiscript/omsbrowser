@@ -305,7 +305,7 @@ function post(url: char*, body: char*) => char* {
 function normalize(s: char*) => char* {
     let t: char* = U.trim(s);
     let out: char* = t;
-    if (U.slen(t) > 0 && !isHttp(t) && !U.startsAt(t, 0, "file://") && !Fs.exists(t)) out = U.cat("https://", t);
+    if (U.slen(t) > 0 && !isHttp(t) && !U.startsAt(t, 0, "about:") && !U.startsAt(t, 0, "file://") && !Fs.exists(t)) out = U.cat("https://", t);
     return out;
 }
 
@@ -314,6 +314,7 @@ function load(url: char*) => char* {
     lastDownload = false;
     lastType = "";
     if (isHttp(url)) return readHttp(url);
+    if (U.startsAt(url, 0, "about:")) return U.dup("<html><head><title>New tab</title></head><body></body></html>");
     let p: char* = url;
     if (U.startsAt(url, 0, "file://")) p = U.sub(url, 7, U.slen(url));
     let o: char* = readLocal(p);

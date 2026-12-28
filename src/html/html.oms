@@ -184,6 +184,7 @@ function parseHtml(src: char*, doc: Doc*) => void {
                 let href: char* = "";
                 let srcAttr: char* = "";
                 let rel: char* = "";
+                let typeAttr: char* = "";
                 let selfClose: bool = false;
                 let inTag: bool = true;
                 while (inTag && j < n) {
@@ -215,6 +216,7 @@ function parseHtml(src: char*, doc: Doc*) => void {
                         if (U.streq(an, "href")) href = av;
                         else if (U.streq(an, "src")) srcAttr = av;
                         else if (U.streq(an, "rel")) rel = av;
+                        else if (U.streq(an, "type")) typeAttr = av;
                     }
                 }
                 i = j;
@@ -250,6 +252,8 @@ function parseHtml(src: char*, doc: Doc*) => void {
                     if (e < 0) e = n;
                     let body: char* = U.sub(src, i, e);
                     if (U.streq(name, "style")) doc.css = U.cat(doc.css, U.cat(body, "\n"));
+                    else if (U.slen(typeAttr) > 0 && !U.streq(typeAttr, "text/javascript")
+                             && !U.streq(typeAttr, "application/javascript") && !U.streq(typeAttr, "module")) { }   // data such as JSON-LD: not run
                     else if (U.slen(srcAttr) > 0) { if (doc.jsN < 4) { doc.jsLinks[doc.jsN] = srcAttr; doc.jsN = doc.jsN + 1; } }
                     else doc.js = U.cat(doc.js, U.cat(body, "\n"));
                     let g: int = U.indexOf(src, e, ">");

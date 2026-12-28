@@ -19,6 +19,8 @@ module V = import "viewers/registry.oms";      // file viewers: text, Markdown, 
 
 module C = import "standard/1/Canvas.oms";      // Pen2D: registers decoded images
 module Img = import "standard/1/Image.oms";      // decoder: Image.load_memory(bytes, len)
+module Http = import "standard/1/Http.oms";
+module BI = import "js/builtins.oms";
 module Th = import "standard/1/Thread.oms";      // Mutex, Atomic
 module Ch = import "standard/1/Channel.oms";     // ThreadPool
 
@@ -36,8 +38,8 @@ let S_ATTACH: int = 7;
 let S_DONE: int = 8;
 let S_IMG: int = 9;              // after the page is shown: one <img> per frame
 let IMG_MAX: int = 48;           // images fetched per page
-let IMG_WORKERS: u64 = 2;        // worker threads for image fetch + decode
-let IMG_PER_FRAME: int = 3;      // GPU uploads / node updates per frame on the main thread
+let IMG_WORKERS: u64 = 8;        // worker threads for image + stylesheet fetches
+let IMG_PER_FRAME: int = 8;      // GPU uploads / node updates per frame on the main thread
 let BG_MAX: int = 64;            // CSS background images per page
 let BGC_MAX: int = 48;           // entries in the background image cache
 let CSS_MAX: int = 20;           // stylesheets queued per page (Browser.cssQ size)
@@ -223,6 +225,38 @@ struct ImgSlot {
     url: char* = nullptr;
     buf: Str.String;
     im: Img.Image;
+    http: bool = false;              // fetched without the lock; the main thread logs it afterwards
+    code: int = 0;
+    bytes: int = 0;
+}
+
+// Thread-safe fetch: its own curl handle and no Net globals, so requests run side by side.
+function fetchRaw(url: char*, out: Str.String*, code: int*, bytes: int*) => bool {
+    let r: Http.Response;
+    let got: bool = Http.get(url, &r);
+    let status: int = r.status as int;
+    code[0] = status;
+    bytes[0] = r.body.len as int;
+    let ok: bool = false;
+    if (got && status >= 200 && status < 300 && r.body.len > 0) ok = r.body.clone(out);
+    r.free();
+    return ok;
+}
+
+struct CssJob {
+    url: char* = nullptr;
+    buf: Str.String;
+    ok: bool = false;
+    code: int = 0;
+    bytes: int = 0;
+    pending: bool = false;
+    finished: Th.Atomic;
+}
+
+function cssJob(p: void*) => void {
+    let j: CssJob* = p as CssJob*;
+    j.ok = fetchRaw(j.url, &j.buf, &j.code, &j.bytes);
+    j.finished.store(1);
 }
 
 // runs on a worker thread: no Ui, no Pen2D (GPU), no Dbg here
@@ -230,9 +264,13 @@ function imgJob(p: void*) => void {
     let s: ImgSlot* = p as ImgSlot*;
     if (s.epochP.load() != s.epoch) { s.st.store(K_SKIP); return; }
     let ok: bool = false;
-    s.netM.lock();
-    if (s.epochP.load() == s.epoch) ok = Net.loadBytes(s.url, &s.buf);
-    s.netM.unlock();
+    s.http = Net.isHttp(s.url);
+    if (s.http) ok = fetchRaw(s.url, &s.buf, &s.code, &s.bytes);
+    else {
+        s.netM.lock();                                          // local files: Net.loadBytes writes the shared log
+        ok = Net.loadBytes(s.url, &s.buf);
+        s.netM.unlock();
+    }
     if (s.epochP.load() != s.epoch) { s.st.store(K_SKIP); return; }
     if (!ok) { s.st.store(K_FAIL); return; }
     if (s.im.load_memory(s.buf.data as u8*, s.buf.len as int)) {
@@ -298,7 +336,12 @@ function cleanBgUrl(u: char*) => char* {
     let last: int = 0 - 1;
     let i: int = 0;
     while (i + 4 <= n) { if (U.startsAt(u, i, "url(")) last = i; i = i + 1; }
-    if (last < 0) return u;
+    if (last < 0) {
+        if (U.startsAt(u, 0, "data:")) return u;
+        let e: int = 0;
+        while (e < n && (u[e] as int) != 34 && (u[e] as int) != 39) { e = e + 1; }
+        return U.sub(u, 0, e);
+    }
     let j: int = last + 4;
     while (j < n && U.isSpace(u[j] as int)) { j = j + 1; }
     let q: int = 0;
@@ -418,6 +461,10 @@ struct Browser {
     imgI: int = 0;
     imgDone: int = 0;
     slots: [48]ImgSlot;
+    cssJobs: [20]CssJob;
+    bgJobs: [64]CssJob;
+    failUrl: [64]char*;          // backgrounds that failed: never requested again
+    failN: int = 0;
     slotsUsed: int = 0;
     pool: Ch.ThreadPool;
     netM: Th.Mutex;              // serializes Net.* between the main thread and the image workers
@@ -553,6 +600,10 @@ struct Browser {
         while (i < this.imgN && budget > 0) {
             let s: ImgSlot* = &this.slots[i];
             let st: i64 = s.st.load();
+            if ((st == K_RASTER || st == K_BYTES || st == K_FAIL) && s.http) {
+                Net.logNote(s.url, st != K_FAIL, s.code, s.bytes);
+                s.http = false;
+            }
             if (st == K_SVG) {
                 this.loadInlineSvg(this.imgQ[i], A.attr(this.imgQ[i], "data-osb-svg"));
                 s.st.store(K_DONE); this.imgDone = this.imgDone + 1; budget = budget - 1;
@@ -673,6 +724,79 @@ struct Browser {
         this.status = nextStatus;
     }
 
+    // fetch every stylesheet of the page at once; S_CSS_LINK then applies them in document order
+    prefetchCss() => void {
+        if (this.workersOn) this.pool.wait();                   // nothing may still be writing these slots
+        let i: int = 0;
+        while (i < this.doc.cssN && i < CSS_MAX) {
+            let j: CssJob* = &this.cssJobs[i];
+            j.ok = false;
+            j.pending = false;
+            j.finished.store(0);
+            j.url = Net.resolve(this.url, this.doc.cssLinks[i]);
+            if (this.workersOn && Net.isHttp(j.url)) {
+                j.pending = this.pool.submit(cssJob, j as void*);
+            }
+            i = i + 1;
+        }
+    }
+
+    // same as prefetchCss, for external scripts; S_JS_LINK keeps them in document order
+    prefetchJs() => void {
+        if (this.workersOn) this.pool.wait();
+        let i: int = 0;
+        while (i < this.doc.jsN && i < CSS_MAX) {
+            let j: CssJob* = &this.cssJobs[i];
+            j.ok = false;
+            j.pending = false;
+            j.finished.store(0);
+            j.url = Net.resolve(this.url, this.doc.jsLinks[i]);
+            if (this.workersOn && Net.isHttp(j.url)) {
+                j.pending = this.pool.submit(cssJob, j as void*);
+            }
+            i = i + 1;
+        }
+    }
+
+    jobsReady(count: int) => bool {
+        let i: int = 0;
+        while (i < count && i < CSS_MAX) {
+            if (this.cssJobs[i].pending && this.cssJobs[i].finished.load() != 1) return false;
+            i = i + 1;
+        }
+        return true;
+    }
+
+    hasFailed(u: char*) => bool {
+        let i: int = 0;
+        while (i < this.failN) { if (U.streq(this.failUrl[i], u)) return true; i = i + 1; }
+        return false;
+    }
+
+    // start downloading the queued backgrounds from index `from`; stepBg picks them up as they finish
+    queueBgs(from: int) => void {
+        if (!this.workersOn) return;
+        this.pool.wait();
+        let i: int = from;
+        while (i < this.bgN) {
+            let j: CssJob* = &this.bgJobs[i];
+            if (j.pending && j.ok) j.buf.free();
+            j.pending = false; j.ok = false;
+            j.finished.store(0);
+            let u: char* = this.bgQ[i].st.bgUrl;
+            let seen: bool = u == nullptr || this.hasFailed(u);
+            let k: int = 0;
+            while (!seen && k < this.bgcN) { seen = U.streq(this.bgcUrl[k], u); k = k + 1; }
+            k = from;
+            while (!seen && k < i) { let v: char* = this.bgQ[k].st.bgUrl; if (v != nullptr) seen = U.streq(v, u); k = k + 1; }
+            if (!seen && !U.startsAt(cleanBgUrl(u), 0, "data:")) {
+                j.url = Net.resolve(this.url, cleanBgUrl(u));
+                if (Net.isHttp(j.url)) j.pending = this.pool.submit(cssJob, j as void*);
+            }
+            i = i + 1;
+        }
+    }
+
     // one stage of the load; each blocks only for its own work
     runStage() => void {
         let st: int = this.state;
@@ -732,11 +856,20 @@ struct Browser {
         else if (st == S_CSS_INLINE) {
             this.queueCss(this.doc.css, this.url);
             this.stageI = 0;
+            if (this.doc.cssN > 0) this.prefetchCss();
             if (this.doc.cssN > 0) this.finishStage("inline css", S_CSS_LINK, "Fetching stylesheet 1");
-            else { this.jsAcc = U.dup(""); this.publishCss(); this.finishStage("inline css", S_JS_LINK, "Loading scripts"); }
+            else { this.jsAcc = U.dup(""); this.prefetchJs(); this.publishCss(); this.finishStage("inline css", S_JS_LINK, "Loading scripts"); }
         }
         else if (st == S_CSS_LINK) {
-            let sheet: char* = Net.load(Net.resolve(this.url, this.doc.cssLinks[this.stageI]));
+            let sheet: char* = nullptr;
+            if (this.stageI < CSS_MAX && this.cssJobs[this.stageI].ok) {
+                let j: CssJob* = &this.cssJobs[this.stageI];
+                sheet = U.dup(j.buf.data as char*);
+                Net.logNote(j.url, true, j.code, j.bytes);
+                j.buf.free();
+                j.ok = false;
+            }
+            else sheet = Net.load(Net.resolve(this.url, this.doc.cssLinks[this.stageI]));
             let cssUrl: char* = Net.resolve(this.url, this.doc.cssLinks[this.stageI]);
             Dbg.log(U.cat("stylesheet: ", cssUrl));
             if (sheet != nullptr) {
@@ -747,7 +880,7 @@ struct Browser {
             else Dbg.log(U.cat("stylesheet failed: ", cssUrl));
             this.stageI = this.stageI + 1;
             if (this.stageI < this.doc.cssN) this.finishStage("stylesheet", S_CSS_LINK, U.cat("Fetching stylesheet ", U.fromInt(this.stageI + 1)));
-            else { this.stageI = 0; this.jsAcc = U.dup(""); this.publishCss(); this.finishStage("stylesheet", S_JS_LINK, "Loading scripts"); }
+            else { this.stageI = 0; this.jsAcc = U.dup(""); this.prefetchJs(); this.publishCss(); this.finishStage("stylesheet", S_JS_LINK, "Loading scripts"); }
         }
         else if (st == S_JS_LINK) {
             let remote: bool = Net.isHttp(this.url);
@@ -757,7 +890,15 @@ struct Browser {
             }
             else if (this.stageI < this.doc.jsN) {
                 let jsUrl: char* = Net.resolve(this.url, this.doc.jsLinks[this.stageI]);
-                let code: char* = Net.load(jsUrl);
+                let code: char* = nullptr;
+                if (this.stageI < CSS_MAX && this.cssJobs[this.stageI].ok) {
+                    let j: CssJob* = &this.cssJobs[this.stageI];
+                    code = U.dup(j.buf.data as char*);
+                    Net.logNote(j.url, true, j.code, j.bytes);
+                    j.buf.free();
+                    j.ok = false;
+                }
+                else code = Net.load(jsUrl);
                 if (code != nullptr) this.jsAcc = U.cat(this.jsAcc, U.cat("\n/*@@", U.cat(jsUrl, U.cat("*/\n", U.cat(code, "\n")))));   // marker: error positions name the script
                 this.stageI = this.stageI + 1;
                 this.finishStage("script fetch", S_JS_LINK, "Loading scripts");
@@ -769,6 +910,7 @@ struct Browser {
             if (U.slen(js) > JS_MAX) Dbg.log("scripts skipped: larger than JS_MAX");
             else if (U.slen(this.doc.js) + U.slen(this.jsAcc) > 0) {
                 JS.setViewport(this.page.box.w as double, this.page.box.h as double);   // window.innerWidth / innerHeight
+                BI.pageUrl = this.url;
                 JS.run(this.doc.root, js);                       // runs the scripts, then fires DOMContentLoaded + load
             }
             this.finishStage("run js", S_ATTACH, "Styling & layout");
@@ -788,6 +930,7 @@ struct Browser {
             this.stageName = "style + layout";
             this.state = S_IDLE;
             if (this.pen != nullptr) this.collectBgs(this.page);          // the cascade has run, so st.bgUrl is known now
+            if (this.pen != nullptr) this.queueBgs(0);
             if (this.pen != nullptr) { Dbg.log(U.cat("backgrounds queued: ", U.fromInt(this.bgN))); this.bgScan = 45; }
             if (this.pen != nullptr && (this.imgN > 0 || this.bgN > 0)) { this.state = S_IMG; this.status = "Loading images"; this.submitImages(); }
         }
@@ -846,11 +989,13 @@ struct Browser {
     // load the next queued background image (main thread, one per frame). Returns false when the queue is empty.
     stepBg() => bool {
         if (this.bgI >= this.bgN) return false;
+        let job: CssJob* = &this.bgJobs[this.bgI];
+        if (job.pending && job.finished.load() != 1) return true;     // still downloading: keep the window live
         let n: UI.Node* = this.bgQ[this.bgI];
         this.bgI = this.bgI + 1;
         let u: char* = n.st.bgUrl;                                      // raw value: cache key and n.bgImgUrl (painter compares it with st.bgUrl)
         let fetchUrl: char* = cleanBgUrl(u);                            // what is actually downloaded
-        if (u != nullptr) {
+        if (u != nullptr && !this.hasFailed(u)) {
             // 1. cache hit: the same image was already decoded (this page or an earlier one)
             let hit: int = 0 - 1;
             let ci: int = 0;
@@ -867,6 +1012,11 @@ struct Browser {
                 let got: bool = false;
                 let abs: char* = fetchUrl;
                 if (U.startsAt(fetchUrl, 0, "data:")) got = decodeDataUri(fetchUrl, &buf);
+                else if (job.pending) {
+                    abs = job.url;
+                    if (job.ok) got = job.buf.clone(&buf);
+                    Net.logNote(job.url, job.ok, job.code, job.bytes);
+                }
                 else {
                     got = Net.loadBytes(fetchUrl, &buf);
                     if (!got) { abs = Net.resolve(this.url, fetchUrl); got = Net.loadBytes(abs, &buf); }
@@ -896,10 +1046,15 @@ struct Browser {
                     }
                     else Dbg.log(U.cat("background image not decoded: ", U.cat(abs, U.cat(" (", U.cat(U.fromInt(buf.len as int), " bytes)")))));
                 }
-                else Dbg.log(U.cat("background image not loaded: ", abs));
+                else {
+                    Dbg.log(U.cat("background image not loaded: ", abs));
+                    if (this.failN < 64) { this.failUrl[this.failN] = U.dup(u); this.failN = this.failN + 1; }
+                }
                 buf.free();
             }
         }
+        if (job.pending && job.ok) job.buf.free();
+        job.pending = false;
         this.status = U.cat("Loading backgrounds ", U.cat(U.fromInt(this.bgI), U.cat("/", U.fromInt(this.bgN))));
         return true;
     }
@@ -959,6 +1114,8 @@ struct Browser {
             Dbg.log(U.cat(this.stageName, U.cat(": ", U.cat(U.fromInt((now - this.stageT) as int), " ms"))));
             this.stageName = nullptr;
         }
+        if (this.state == S_CSS_LINK && !this.jobsReady(this.doc.cssN)) return;    // downloads still running
+        if (this.state == S_JS_LINK && !this.jobsReady(this.doc.jsN)) return;
         if (this.state != S_IDLE) {
             this.stageT = now;
             this.runStage();
@@ -968,6 +1125,7 @@ struct Browser {
             if (this.bgScan == 0) {                                  // late rescan: picks up backgrounds the first pass could not see
                 let before: int = this.bgN;
                 this.collectBgs(this.page);
+                this.queueBgs(before);
                 Dbg.log(U.cat("background rescan: +", U.fromInt(this.bgN - before)));
                 if (this.bgI < this.bgN) { this.state = S_IMG; this.status = "Loading backgrounds"; }
             }

@@ -27,7 +27,7 @@ module B = import "browser.oms";
 module Dbg = import "dbg.oms";
 module Net = import "net/loader.oms";                // request log (Network tab)
 
-let LH: int = 16;                // row height   (ADAPT to pen.textHeight)
+let LH: int = 20;                // row height   (ADAPT to pen.textHeight)
 let TOP: int = 28;               // first content line under the tab bar
 let REPMAX: int = 96;            // distinct (property, status) pairs kept in the Report
 let COLLMAX: int = 1024;         // nodes whose collapsed state was toggled by hand
@@ -123,7 +123,25 @@ function inspLeaf(f: UI.Node*) => bool {
     return r;
 }
 
+// true when target is n or below it
+function inspHas(n: UI.Node*, target: UI.Node*) => bool {
+    if (n == target) return true;
+    let c: UI.Node* = n.first;
+    while (c != nullptr) {
+        if (inspHas(c, target)) return true;
+        c = c.next;
+    }
+    return false;
+}
+
+function inspIcon(pen: C.Pen2D*, path: char*) => u32 {
+    let svg: char* = U.cat(U.cat("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='#e8ecf8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='", path), "'/></svg>");
+    let w: float = 0.0; let h: float = 0.0;
+    return pen.createImageSvg(svg as u8*, U.slen(svg), 2.0, 0x000000, &w, &h) as u32;
+}
+
 struct Inspector {
+    icPick: u32 = 0; icWarn: u32 = 0; icScan: u32 = 0;
     win: C.Win* = nullptr;
     pen: C.Pen2D* = nullptr;
     tab: int = 0;                // 0 DOM, 1 Console, 2 Report, 3 Network, 4 Assets
@@ -148,6 +166,10 @@ struct Inspector {
     winW: float = 640.0;
     split: float = 400.0;        // y where the styles panel starts (DOM tab)
     treeRows: int = 20;
+    frac: float = 0.5;           // share of the height for the styles panel
+    dragging: bool = false;
+    picking: bool = false;       // hover the page to inspect, click to choose
+    hover: UI.Node* = nullptr;   // node of the tree row under the mouse
     myLast: float = 0.0;
     gen: int = 0;
 
@@ -202,6 +224,9 @@ struct Inspector {
             if (this.win == nullptr) Dbg.error("inspector: createWindow failed");
             else {
                 this.pen = this.win.context2d();
+                this.icPick = inspIcon(this.pen, "M3 2l10 5-4.5 1.5L7 13z");
+                this.icWarn = inspIcon(this.pen, "M8 2.5 14.5 13.5h-13zM8 6.5v3M8 11.6v.1");
+                this.icScan = inspIcon(this.pen, "M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3");
                 this.rows = U.alloc(8 * 128) as UI.Node**;
                 this.rowKind = U.alloc(8 * 128) as int*;
                 this.rowDepth = U.alloc(8 * 128) as int*;
@@ -224,6 +249,10 @@ struct Inspector {
                 this.nrep = 0;
                 this.repAll = 0;
                 this.repDirty = true;
+                this.frac = 0.5;
+                this.dragging = false;
+                this.picking = false;
+                this.hover = nullptr;
             }
         }
     }
@@ -356,15 +385,16 @@ struct Inspector {
             this.nrows = k + 1;
             let pen: C.Pen2D* = this.pen;
             let x: float = 8.0 + (depth * 12) as float;
-            let yf: float = y as float;
+            let yf: float = (y + 2) as float;
             let tag: char* = A.tagOf(n);
-            if (n == this.selected) pen.fillRect(0.0, yf, this.winW, LH as float, 0x3A5BC8FF);
+            if (n == this.selected) pen.fillRect(0.0, y as float, this.winW, LH as float, 0x3563D9FF);
+            for (g in 0..<depth) pen.fillRect((14 + g * 12) as float, y as float, 1.0, LH as float, 0x2A2F40FF);
             let cx: float = x + this.cw * 2.0;                      // two cells for the arrow
             if (kind == 1) { this.drawClose(cx, yf, tag); }
             else {
                 if (kind == 2) {
-                    if (coll) pen.text(x, yf, ">", 0xB0B0C0FF);
-                    else pen.text(x, yf, "v", 0xB0B0C0FF);
+                    if (coll) pen.text(x, yf, ">", 0x9A9AB0FF);
+                    else pen.text(x, yf, "v", 0x9A9AB0FF);
                 }
                 pen.text(cx, yf, "<", 0x6A6A7AFF);
                 cx = cx + this.cw;
@@ -524,7 +554,7 @@ struct Inspector {
         this.pv = this.pv + 1;
         let y: int = this.pTop + (vl - this.sSty) * LH;
         let r: int = 0 - 1;
-        if (vl >= this.sSty && y + LH <= this.pBot) r = y;
+        if (vl >= this.sSty && y + LH <= this.pBot) r = y + 2;
         return r;
     }
 
@@ -605,7 +635,7 @@ struct Inspector {
     // html body main section.hero div.background-image   (the selected one highlighted; trimmed on the left to fit)
     crumbs(b: B.Browser*, y: int) => void {
         let pen: C.Pen2D* = this.pen;
-        pen.fillRect(0.0, y as float, this.winW, LH as float, 0x2A2A33FF);
+        pen.fillRect(0.0, y as float, this.winW, LH as float, 0x161923FF);
         let root: UI.Node* = b.doc.root;
         let n: UI.Node* = this.selected;
         if (root == nullptr || n == nullptr) return;
@@ -631,7 +661,7 @@ struct Inspector {
             let tag: char* = A.tagOf(c);
             let cls: char* = A.attr(c, "class");
             let w: float = this.crumbW(c) as float;
-            if (i == 0) pen.fillRect(x - 3.0, yf, this.cw * w + 6.0, LH as float, 0x3A5BC8FF);
+            if (i == 0) pen.fillRect(x - 3.0, yf, this.cw * w + 6.0, LH as float, 0x3563D9FF);
             pen.text(x, yf, tag, 0x7FB0FFFF);
             if (U.slen(cls) > 0) {
                 let cl: int = this.firstClassLen(cls);
@@ -643,10 +673,44 @@ struct Inspector {
         }
     }
 
+    // Draws over the page, in the browser window. Call right after ui.frame().
+    highlight(pen: C.Pen2D*, hot: UI.Node*, page: UI.Node*, b: B.Browser*) => void {
+        if (!this.isOpen() || this.gen != b.gen || b.doc.root == nullptr) return;
+        let n: UI.Node* = this.selected;
+        if (this.tab == T_DOM && this.hover != nullptr) n = this.hover;
+        if (this.picking && hot != nullptr && inspHas(b.doc.root, hot)) n = hot;
+        if (n == nullptr || !inspHas(b.doc.root, n)) return;       // compares pointers only: n may be gone
+        if (n.kind == UI.NK_TEXT) n = n.parent;
+        if (n == nullptr || n.box.w <= 0.0 || n.box.h <= 0.0) return;
+        let x: float = n.box.x; let y: float = n.box.y;
+        let p: UI.Node* = n.parent;
+        while (p != nullptr) {                                    // undo the scrolling of every scroll box above
+            if (p.st.overflow != UI.OV_VISIBLE) { x = x - p.scrollX; y = y - p.scrollY; }
+            p = p.parent;
+        }
+        // clip to the page area so the toolbar is never painted over
+        let l: float = x; let t: float = y; let r: float = x + n.box.w; let d: float = y + n.box.h;
+        if (l < page.box.x) l = page.box.x;
+        if (t < page.box.y) t = page.box.y;
+        if (r > page.box.x + page.box.w) r = page.box.x + page.box.w;
+        if (d > page.box.y + page.box.h) d = page.box.y + page.box.h;
+        if (r <= l || d <= t) return;
+        pen.fillRect(l, t, r - l, d - t, 0x3563D940);
+        pen.fillRect(l, t, r - l, 2.0, 0x3563D9FF);
+        pen.fillRect(l, d - 2.0, r - l, 2.0, 0x3563D9FF);
+        pen.fillRect(l, t, 2.0, d - t, 0x3563D9FF);
+        pen.fillRect(r - 2.0, t, 2.0, d - t, 0x3563D9FF);
+        let tip: char* = U.cat(A.tagOf(n), U.cat("  ", U.cat(U.fromInt(n.box.w as int), U.cat(" x ", U.fromInt(n.box.h as int)))));
+        let ty: float = t - 20.0;
+        if (ty < page.box.y) ty = t + 2.0;
+        pen.fillRect(l, ty, pen.textWidth(tip, 1.0) + 12.0, 20.0, 0x161923F0);
+        pen.text(l + 6.0, ty + 2.0, tip, 0xE8ECF8FF);
+    }
+
     panel(top: int, bottom: int) => void {
         let pen: C.Pen2D* = this.pen;
-        pen.fillRect(0.0, top as float, this.winW, (bottom - top) as float, 0x23232BFF);
-        pen.fillRect(0.0, top as float, this.winW, 1.0, 0x4A4A5AFF);
+        pen.fillRect(0.0, top as float, this.winW, (bottom - top) as float, 0x12141CFF);
+        pen.fillRect(0.0, top as float, this.winW, 1.0, 0x2A2F40FF);
         let n: UI.Node* = this.selected;
         if (n == nullptr) {
             pen.text(10.0, (top + 6) as float, "click a row (or an element on the page) to inspect", 0x8A8A9AFF);
@@ -690,7 +754,7 @@ struct Inspector {
                 pen.text(hx + this.cw, yf, cls, 0x80D090FF);
                 hx = hx + this.cw * ((U.slen(cls) + 2) as float);
             }
-            if (first != nullptr) pen.text(hx + this.cw, yf, this.sumStr, 0xFFA040FF);
+            if (first != nullptr && bad > 0) pen.text(hx + this.cw, yf, this.sumStr, 0xFFA040FF);
         }
 
         // attributes
@@ -1022,7 +1086,11 @@ struct Inspector {
             this.winW = win.width() as float;
             let h: float = win.height() as float;
             this.cw = pen.textWidth("M", 1.0);
-            let ph: float = h * 0.5;                                               // styles panel: lower half
+            if (!win.mouseDown()) this.dragging = false;
+            if (this.tab == T_DOM && win.mousePressed() && win.my >= this.split - 4.0 && win.my <= this.split + 4.0) this.dragging = true;
+            if (this.dragging && h > 0.0) this.frac = (h - win.my) / h;
+            if (this.frac > 0.8) this.frac = 0.8;
+            let ph: float = h * this.frac;                                         // styles panel: drag its top edge
             if (ph < 190.0) ph = 190.0;
             this.split = h - ph;
             if (this.split < 80.0) this.split = 80.0;
@@ -1046,16 +1114,13 @@ struct Inspector {
                 let mx: float = win.mx;
                 let my: float = win.my;
                 if (my < 24.0) {
-                    if ((this.tab == T_DOM || this.tab == T_REP) && mx >= this.winW - 150.0) {
+                    if (this.tab == T_DOM && mx >= this.winW - 68.0 && mx < this.winW - 40.0) { this.picking = !this.picking; }
+                    else if ((this.tab == T_DOM || this.tab == T_REP) && mx >= this.winW - 34.0) {
                         if (this.tab == T_DOM) { this.problemsOnly = !this.problemsOnly; this.sSty = 0; }
                         else { this.repDirty = true; this.scroll = 0; }
                     }
-                    else {
-                        if (mx < 70.0) this.switchTab(T_DOM);
-                        else if (mx < 150.0) this.switchTab(T_CON);
-                        else if (mx < 230.0) this.switchTab(T_REP);
-                        else if (mx < 320.0) this.switchTab(T_NET);
-                        else this.switchTab(T_ASS);
+                    else if (mx < 400.0) {
+                        this.switchTab((mx / 80.0) as int);
                     }
                 }
                 else if (this.tab == T_DOM) {
@@ -1099,22 +1164,32 @@ struct Inspector {
             if (win.keyRepeat(267)) this.nudge(10);                                // PgDn
             if (win.keyRepeat(266)) this.nudge(0 - 10);                            // PgUp
 
-            pen.fillRect(0.0, 0.0, this.winW, 24.0, 0x2A2A33FF);
-            let c0: u32 = 0x8A8A9AFF; let c1: u32 = 0x8A8A9AFF; let c2: u32 = 0x8A8A9AFF;
-            let c3: u32 = 0x8A8A9AFF; let c4: u32 = 0x8A8A9AFF;
-            if (this.tab == T_DOM) c0 = 0xFFFFFFFF; else if (this.tab == T_CON) c1 = 0xFFFFFFFF;
-            else if (this.tab == T_REP) c2 = 0xFFFFFFFF; else if (this.tab == T_NET) c3 = 0xFFFFFFFF; else c4 = 0xFFFFFFFF;
-            pen.text(10.0, 4.0, "DOM", c0);
-            pen.text(80.0, 4.0, "Console", c1);
-            pen.text(160.0, 4.0, "Report", c2);
-            pen.text(240.0, 4.0, "Network", c3);
-            pen.text(330.0, 4.0, "Assets", c4);
+            pen.fillRect(0.0, 0.0, this.winW, h, 0x0E1016FF);
+            pen.fillRect(0.0, 0.0, this.winW, 24.0, 0x161923FF);
+            pen.fillRect(0.0, 24.0, this.winW, 1.0, 0x2A2F40FF);
+            if (win.my < 24.0 && win.mx < 400.0) pen.fillRect((((win.mx / 80.0) as int) * 80) as float, 0.0, 80.0, 24.0, 0xFFFFFF14);
+            pen.fillRect((this.tab * 80) as float, 22.0, 80.0, 2.0, 0x3563D9FF);
+            let names: char*[5];
+            names[0] = "DOM"; names[1] = "Console"; names[2] = "Report"; names[3] = "Network"; names[4] = "Assets";
+            for (t in 0..<5) {
+                let col: u32 = 0x9A9AB0FF;
+                if (t == this.tab) col = 0xE8ECF8FF;
+                pen.text((t * 80 + 10) as float, 4.0, names[t], col);
+            }
+            let right: float = this.winW - 34.0;
             if (this.tab == T_DOM) {
-                if (this.problemsOnly) pen.text(this.winW - 150.0, 4.0, "[x] problems only", 0xFFA040FF);
-                else pen.text(this.winW - 150.0, 4.0, "[ ] problems only", 0x8A8A9AFF);
+                let pc: u32 = 0x1E2230FF;
+                if (this.picking) pc = 0x3563D9FF;
+                pen.fillRect(right - 34.0, 2.0, 28.0, 20.0, pc);
+                pen.image(this.icPick, right - 28.0, 4.0, 16.0, 16.0);
+                let fc: u32 = 0x1E2230FF;
+                if (this.problemsOnly) fc = 0x3563D9FF;
+                pen.fillRect(right, 2.0, 28.0, 20.0, fc);
+                pen.image(this.icWarn, right + 6.0, 4.0, 16.0, 16.0);
             }
             else if (this.tab == T_REP) {
-                pen.text(this.winW - 150.0, 4.0, "[rescan]", 0x8A8A9AFF);
+                pen.fillRect(right, 2.0, 28.0, 20.0, 0x1E2230FF);
+                pen.image(this.icScan, right + 6.0, 4.0, 16.0, 16.0);
             }
 
             if (this.tab == T_DOM) {
@@ -1127,6 +1202,12 @@ struct Inspector {
                     this.scroll = this.line - 1;
                     if (this.scroll < 0) this.scroll = 0;
                 }
+                this.hover = nullptr;
+                if (win.my >= 28.0 && win.my < (splitI - LH) as float) {          // hovered row
+                    let hk: int = ((win.my - 28.0) / (LH as float)) as int;
+                    if (hk < this.nrows) this.hover = this.rows[hk];
+                    if (hk < this.nrows) pen.fillRect(0.0, (28 + hk * LH) as float, this.winW, LH as float, 0xFFFFFF14);
+                }
                 this.crumbs(b, splitI - LH);
                 this.panel(splitI, h as int);
             } else if (this.tab == T_CON) {
@@ -1138,6 +1219,20 @@ struct Inspector {
                 this.networkView(h);
             } else {
                 this.assetsView(b, h);
+            }
+
+            if (win.my < 24.0 && win.mx >= this.winW - 68.0) {
+                let tip: char* = "";
+                if (this.tab == T_DOM) {
+                    if (win.mx >= this.winW - 34.0) tip = "Problems only";
+                    else if (win.mx < this.winW - 40.0) tip = "Pick element";
+                }
+                else if (this.tab == T_REP && win.mx >= this.winW - 34.0) tip = "Rescan";
+                if (U.slen(tip) > 0) {
+                    let tw: float = pen.textWidth(tip, 1.0) + 12.0;
+                    pen.fillRect(this.winW - tw - 6.0, 26.0, tw, 20.0, 0x2B3148FF);
+                    pen.text(this.winW - tw, 28.0, tip, 0xE8ECF8FF);
+                }
             }
         }
     }

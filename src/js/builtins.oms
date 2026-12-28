@@ -66,7 +66,44 @@ function navigatorObj(out: OBJ.Value*) => void {
     OBJ.setRef(out, OBJ.K_OBJECT, nav as void*);
 }
 
+let pageUrl: char* = "about:blank";     // set by browser.oms before the page's scripts run
+
+// window.location, read-only as far as navigation goes
+function locationObj(out: OBJ.Value*) => void {
+    let u: char* = pageUrl;
+    let n: int = U.slen(u);
+    let s: int = U.indexOf(u, 0, "://");
+    let hostAt: int = 0;
+    let proto: char* = "about:";
+    if (s >= 0) { proto = U.sub(u, 0, s + 1); hostAt = s + 3; }
+    let h: int = n; let q: int = n; let p: int = n;
+    let i: int = n - 1;
+    while (i >= hostAt) {
+        let c: int = u[i] as int;
+        if (c == 35) h = i;
+        if (c == 63) q = i;
+        if (c == 47) p = i;
+        i = i - 1;
+    }
+    if (q > h) q = h;
+    if (p > q) p = q;
+    let host: char* = U.sub(u, hostAt, p);
+    let path: char* = U.sub(u, p, q);
+    if (U.slen(path) == 0) path = "/";
+    let o: OBJ.Obj* = OBJ.newObj(false);
+    let v: OBJ.Value;
+    OBJ.setStr(&v, u); OBJ.objSet(o, "href", &v);
+    OBJ.setStr(&v, proto); OBJ.objSet(o, "protocol", &v);
+    OBJ.setStr(&v, host); OBJ.objSet(o, "host", &v); OBJ.objSet(o, "hostname", &v);
+    OBJ.setStr(&v, path); OBJ.objSet(o, "pathname", &v);
+    OBJ.setStr(&v, U.sub(u, q, h)); OBJ.objSet(o, "search", &v);
+    OBJ.setStr(&v, U.sub(u, h, n)); OBJ.objSet(o, "hash", &v);
+    OBJ.setStr(&v, U.cat(proto, U.cat("//", host))); OBJ.objSet(o, "origin", &v);
+    OBJ.setRef(out, OBJ.K_OBJECT, o as void*);
+}
+
 function global(name: char*, out: OBJ.Value*) => bool {
+    if (U.streq(name, "location")) { locationObj(out); return true; }
     if (U.streq(name, "navigator")) { navigatorObj(out); return true; }
     if (isCtorName(name)) { OBJ.setRef(out, OBJ.K_CTOR, nullptr); out.s = name; return true; }
     if (U.streq(name, "Math")) { OBJ.setRef(out, OBJ.K_MATH, nullptr); return true; }
@@ -165,6 +202,17 @@ function callString(s: char*, name: char*, args: OBJ.Value*, argc: int, out: OBJ
         let found: int = 0 - 1;
         while (i + nl <= n && found < 0) { if (U.streq(U.sub(s, i, i + nl), needle)) found = i; i = i + 1; }
         OBJ.setNum(out, found as double);
+    }
+    else if (U.streq(name, "match")) {
+        // there is no regex engine yet: a plain string matches as text, a regex never matches
+        OBJ.setNull(out);
+        if (argc > 0 && args[0].k == OBJ.K_STR && U.indexOf(s, 0, args[0].s) >= 0) {
+            let found: OBJ.Obj* = OBJ.newObj(true);
+            let v: OBJ.Value;
+            OBJ.setStr(&v, args[0].s);
+            OBJ.arrPush(found, &v);
+            OBJ.setRef(out, OBJ.K_ARRAY, found as void*);
+        }
     }
     else if (U.streq(name, "slice") || U.streq(name, "substring")) {
         let a: int = 0;

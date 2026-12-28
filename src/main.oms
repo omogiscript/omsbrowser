@@ -5,9 +5,11 @@ module UI = import "standard/1/Ui.oms";
 module B = import "browser.oms";
 module CH = import "chrome.oms";
 module INS = import "inspector.oms";
+module HOME = import "home.oms";
+module U = import "util.oms";
 module G = import "standard/1/c/glfw.oms";
 
-let START: char* = "../test/index.html";
+let START: char* = "about:home";
 // Windows runs its own message loop while you drag a window edge, so glfwPollEvents() does not return and the main
 // loop below stalls: the newly exposed area stays black until you let go. GLFW still calls these two callbacks during
 // the drag, so each draws one full frame. (Same pattern as Http.onWrite: plain functions passed as `fn as void*`.)
@@ -34,14 +36,17 @@ let WHEEL_STEP: float = 60.0;                                   // pixels per wh
 function main() => int {
     let app: C.Canvas;
     if (!app.init()) return 2;
-    let win = app.createWindow("OmogiBrowser", 1000, 700);
+    let win = app.createWindow("oms browser", 1000, 700);
     if (win == nullptr) { app.quit(); return 3; }
 
     let ui: UI.Ui;
     ui.init(win);
     let chrome: CH.Chrome;
     let root: UI.Node* = ui.root();
-    chrome.init(root);
+    let title: UI.TitleBar;
+    title.init(&ui, win, root, "oms browser");                  // first, so it stays on top
+    CH.titleCss(&ui);
+    chrome.init(root, ui.pen);
     g_win = win; g_ui = &ui; g_chrome = &chrome;
     G.glfwSetWindowRefreshCallback(win.win.h, onRefresh as void*);
     G.glfwSetFramebufferSizeCallback(win.win.h, onFbSize as void*);
@@ -58,7 +63,7 @@ function main() => int {
 
     while (app.frame()) {
         let ms: double = app.time() * 1000.0;
-        if (win.keyPressed(256)) win.close();                   // Esc
+        if (win.keyPressed(256)) { if (ins.picking) ins.picking = false; else win.close(); }   // Esc
 
         let insOpen: bool = ins.isOpen();
         if (insOpen != recording) {                              // CSS diagnostics only cost anything while the inspector is open
@@ -67,7 +72,14 @@ function main() => int {
             root.markStyle();                                    // re-cascade so every node gets its notes
         }
         chrome.fit(win);                                        // page height = window - toolbar - status line (before the frame, so a resize lays out at once)
+        chrome.titleH = title.height() as float;
         ui.frame();                                             // events -> cascade -> layout -> paint -> backend
+        if (b.url != nullptr && U.streq(b.url, "about:home")) {
+            let p: UI.Node* = chrome.page;
+            let go: char* = HOME.draw(ui.pen, win, p.box.x, p.box.y, p.box.w, p.box.h, app.time());
+            if (go != nullptr && !b.loading) b.navigate(go);
+        }
+        ins.highlight(ui.pen, ui.hovered(), chrome.page, &b);
 
         let wy: float = win.wheelY();                           // notches this frame, + = rolled up
         let wx: float = win.wheelX();                           // sideways wheel / touchpad swipe, + = content moves left
@@ -85,6 +97,10 @@ function main() => int {
         let clicked: bool = false;
         let subForm: UI.Node* = nullptr;                        // form to submit this frame (one at most)
         while (ui.poll(&ev)) {
+            if (ins.isOpen() && ins.picking && b.doc.root != nullptr && INS.inspHas(b.doc.root, ev.node)) {
+                if (ev.kind == UI.EV_CLICK) { ins.select(ev.node); ins.picking = false; }
+                continue;                                       // picking: the page does not react
+            }
             if (ev.kind == UI.EV_CLICK) {
                 clicked = true;
                 if (ins.isOpen()) ins.select(ev.node);
@@ -96,8 +112,9 @@ function main() => int {
                 if (f2 != nullptr) subForm = f2;
             }
         }
+        title.update();
         chrome.update(win, &b);
-        if (clicked) b.handleClicks(ms);
+        if (clicked && !ins.picking) b.handleClicks(ms);
         if (subForm != nullptr) b.submitForm(subForm);
 
         if (!chrome.addr.focus) {
@@ -123,7 +140,7 @@ function main() => int {
         }
 
         // CSS queued by the loader is applied here, where the UI.Ui lives
-        if (b.cssReset) { ui.clearCss(); b.cssReset = false; }
+        if (b.cssReset) { ui.clearCss(); CH.titleCss(&ui); b.cssReset = false; }
         let q: int = 0;
         while (q < b.qN) { ui.addCss(b.cssQ[q]); q = q + 1; }
         b.qN = 0;

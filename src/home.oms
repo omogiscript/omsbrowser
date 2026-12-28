@@ -1,0 +1,66 @@
+// about:home, drawn straight onto the window over the empty page area.
+module C = import "standard/1/Canvas.oms";
+
+// position of dot i: bounces between 0 and 1 at its own speed
+function drift(i: int, t: double, step: int) => float {
+    let v: int = ((i * step) % 1000) + ((t * (6.0 + ((i % 5) as double) * 2.0)) as int);
+    v = v % 2000;
+    if (v > 1000) v = 2000 - v;
+    return (v as float) / 1000.0;
+}
+
+function centred(pen: C.Pen2D*, cx: float, y: float, s: char*, color: u32, scale: float) => void {
+    pen.textScaled(cx - pen.textWidth(s, scale) * 0.5, y, s, color, scale);
+}
+
+// Draws the page and returns the address of a clicked tile, or nullptr.
+function draw(pen: C.Pen2D*, win: C.Win*, x: float, y: float, w: float, h: float, t: double) => char* {
+    pen.fillRect(x, y, w, h, 0x0E1016FF);
+
+    // background: a slowly moving constellation
+    let px: float[36]; let py: float[36];
+    for (i in 0..<36) {
+        px[i] = x + 8.0 + drift(i, t, 271) * (w - 16.0);
+        py[i] = y + 8.0 + drift(i, t * 0.7, 617) * (h - 16.0);
+    }
+    for (i in 0..<36) {
+        for (j in 0..<36) {
+            let dx: float = px[i] - px[j]; let dy: float = py[i] - py[j];
+            if (j > i && dx * dx + dy * dy < 19600.0) pen.line(px[i], py[i], px[j], py[j], 1.0, 0x3563D940);
+        }
+        pen.fillRoundRect(px[i] - 2.0, py[i] - 2.0, 4.0, 4.0, 2.0, 0x6C8FF0B0);
+    }
+
+    let cx: float = x + w * 0.5;
+    let top: float = y + h * 0.24;
+    centred(pen, cx, top, "oms browser", 0xE8ECF8FF, 3.0);
+    centred(pen, cx, top + 64.0, "Type an address above and press Enter", 0x9A9AB0FF, 1.0);
+
+    let names: char*[4]; let urls: char*[4];
+    names[0] = "Godot";       urls[0] = "https://godotengine.org";
+    names[1] = "Google";      urls[1] = "https://www.google.com";
+    names[2] = "OmogiScript"; urls[2] = "https://github.com/omogiscript/omogiscript";
+    names[3] = "Wikipedia";   urls[3] = "https://en.wikipedia.org";
+
+    let cols: int = 4;
+    if (w < 620.0) cols = 2;
+    let left: float = cx - ((cols * 140 - 12) as float) * 0.5;
+    let picked: char* = nullptr;
+    for (k in 0..<4) {
+        let tx: float = left + ((k % cols) * 140) as float;
+        let ty: float = top + 108.0 + ((k / cols) * 108) as float;
+        if (ty + 96.0 <= y + h) {
+            let over: bool = win.mx >= tx && win.mx < tx + 128.0 && win.my >= ty && win.my < ty + 96.0;
+            let bg: u32 = 0x161923F0;
+            if (over) bg = 0x2B3148FF;
+            pen.fillRoundRect(tx, ty, 128.0, 96.0, 10.0, bg);
+            pen.fillRoundRect(tx + 44.0, ty + 16.0, 40.0, 40.0, 10.0, 0x3563D9FF);
+            let letter: char[2];
+            letter[0] = names[k][0]; letter[1] = 0 as char;
+            centred(pen, tx + 64.0, ty + 24.0, &letter[0], 0xFFFFFFFF, 1.5);
+            centred(pen, tx + 64.0, ty + 68.0, names[k], 0xE8ECF8FF, 1.0);
+            if (over && win.mousePressed()) picked = urls[k];
+        }
+    }
+    return picked;
+}

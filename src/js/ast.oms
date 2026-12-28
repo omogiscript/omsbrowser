@@ -43,7 +43,13 @@ let N_TRY: int = 43;     // a = block, s = catch variable ("" if none), b = catc
 let N_THROW: int = 44;   // a
 let N_FOREACH: int = 42; // for (x of a) / for (x in a): s = name, n = 1.0 when declared (let/const/var), op = 1 for `of`, a = iterable, d = body
 
+let N_LABEL: int = 45;   // s = label, a = statement
+let N_DOWHILE: int = 46; // b = body, a = test
+let N_SWITCH: int = 47;  // a = value, b = N_CASE list
+let N_CASE: int = 48;    // a = test (nullptr = default), b = statements
+
 // operators
+let OP_INSTANCEOF: int = 30; let OP_IN: int = 31;
 let OP_NONE: int = 0;
 let OP_ADD: int = 1;  let OP_SUB: int = 2;  let OP_MUL: int = 3;  let OP_DIV: int = 4;  let OP_MOD: int = 5;
 let OP_LT: int = 6;   let OP_GT: int = 7;   let OP_LE: int = 8;   let OP_GE: int = 9;
@@ -67,6 +73,7 @@ struct Node {
     d: Node* = nullptr;
     next: Node* = nullptr;
     line: int = 0;
+    label: char* = nullptr;    // set on a loop body when the loop is labelled
     file: char* = nullptr;
 }
 
@@ -77,7 +84,7 @@ function mk(k: int) => Node* {
     let nd: Node* = U.alloc(sizeof(Node)) as Node*;
     nd.k = k; nd.op = 0; nd.n = 0.0; nd.s = nullptr;
     nd.a = nullptr; nd.b = nullptr; nd.c = nullptr; nd.d = nullptr; nd.next = nullptr;
-    nd.line = curLine; nd.file = curFile;
+    nd.label = nullptr; nd.line = curLine; nd.file = curFile;
     return nd;
 }
 
@@ -95,6 +102,7 @@ function binOp(s: char*) => int {
 
 // precedence for precedence climbing (0 = not binary)
 function prec(op: int) => int {
+    if (op == 30 || op == 31) return 8;
     if (op == 14) return 1;
     if (op == 13) return 2;
     if (op == 12) return 3;

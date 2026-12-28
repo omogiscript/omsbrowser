@@ -373,6 +373,8 @@ function parseBinary(minPrec: int) => AST.Node* {
     while (go && !failed) {
         let op: int = 0;
         if (toks[pos].t == SC.T_PUNCT) op = AST.binOp(toks[pos].s);
+        else if (isKw("instanceof")) op = AST.OP_INSTANCEOF;
+        else if (isKw("in")) op = AST.OP_IN;
         let p: int = AST.prec(op);
         if (p == 0 || p < minPrec) go = false;
         else {
@@ -567,8 +569,54 @@ function parseStatement() => AST.Node* {
         if (isKw("finally")) { pos = pos + 1; r.c = parseBlock(); }
     }
     else if (isKw("throw")) { pos = pos + 1; r = AST.mk(AST.N_THROW); r.a = parseExpression(); endStmt(); }
-    else if (isKw("break")) { pos = pos + 1; r = AST.mk(AST.N_BREAK); endStmt(); }
-    else if (isKw("continue")) { pos = pos + 1; r = AST.mk(AST.N_CONTINUE); endStmt(); }
+    else if (isKw("break") || isKw("continue")) {
+        let kind: int = AST.N_CONTINUE;
+        if (isKw("break")) kind = AST.N_BREAK;
+        let line: int = toks[pos].line;
+        pos = pos + 1;
+        r = AST.mk(kind);
+        if (toks[pos].t == SC.T_ID && toks[pos].line == line) { r.s = toks[pos].s; pos = pos + 1; }
+        endStmt();
+    }
+    else if (isKw("do")) {
+        pos = pos + 1;
+        r = AST.mk(AST.N_DOWHILE);
+        r.b = parseStatement();
+        if (!isKw("while")) fail("expected while");
+        else {
+            pos = pos + 1;
+            expectP("(");
+            r.a = parseExpression();
+            expectP(")");
+            endStmt();
+        }
+    }
+    else if (isKw("switch")) {
+        pos = pos + 1;
+        r = AST.mk(AST.N_SWITCH);
+        expectP("(");
+        r.a = parseExpression();
+        expectP(")");
+        expectP("{");
+        while (!isP("}") && !atEnd() && !failed) {
+            let cs: AST.Node* = AST.mk(AST.N_CASE);
+            if (isKw("case")) { pos = pos + 1; cs.a = parseExpression(); }
+            else if (isKw("default")) pos = pos + 1;
+            else fail("expected case");
+            expectP(":");
+            while (!isP("}") && !isKw("case") && !isKw("default") && !atEnd() && !failed) cs.b = AST.append(cs.b, parseStatement());
+            r.b = AST.append(r.b, cs);
+        }
+        expectP("}");
+    }
+    else if (toks[pos].t == SC.T_ID && toks[pos + 1].t == SC.T_PUNCT && U.streq(toks[pos + 1].s, ":")) {
+        r = AST.mk(AST.N_LABEL);
+        r.s = toks[pos].s;
+        pos = pos + 2;
+        r.a = parseStatement();
+        if (r.a.k == AST.N_WHILE || r.a.k == AST.N_DOWHILE) r.a.b.label = r.s;
+        else if (r.a.k == AST.N_FOR || r.a.k == AST.N_FOREACH) r.a.d.label = r.s;
+    }
     else {
         r = AST.mk(AST.N_EXPR);
         r.a = parseExpression();

@@ -8,7 +8,25 @@ module C = import "standard/1/Canvas.oms";
 module U = import "util.oms";
 module B = import "browser.oms";
 
+// Stroke icons built in memory, so nothing depends on the working folder.
+function icon(btn: UI.Node*, pen: C.Pen2D*, path: char*) => void {
+    let svg: char* = U.cat(U.cat("<svg xmlns='http://www.w3.org/2000/svg' width='16' height='16' viewBox='0 0 16 16' fill='none' stroke='#e8ecf8' stroke-width='1.6' stroke-linecap='round' stroke-linejoin='round'><path d='", path), "'/></svg>");
+    let w: float = 0.0; let h: float = 0.0;
+    let id: int = pen.createImageSvg(svg as u8*, U.slen(svg), 2.0, 0x000000, &w, &h) as int;
+    btn.image(id, 16.0, 16.0);
+}
+
+// Re-run after ui.clearCss(), which also drops the rules TitleBar.init added.
+function titleCss(ui: UI.Ui*) => void {
+    ui.addCss(".tb { height: 36px; flex-shrink: 0; align-items: center; background-color: #161923; }");
+    ui.addCss(".tb-title { margin: 0px 12px; color: #9a9ab0; font-weight: bold; white-space: nowrap; }");
+    ui.addCss(".tb-btn { width: 46px; height: 36px; padding: 0px; flex-shrink: 0; background-color: transparent; border: none; border-radius: 0px; }");
+    ui.addCss(".tb-btn:hover { background-color: #2b3148; }");
+    ui.addCss(".tb-close:hover { background-color: #c42b1c; }");
+}
+
 struct Chrome {
+    titleH: float = 36.0;
     bar: UI.Node* = nullptr;
     back: UI.Node* = nullptr;
     fwd: UI.Node* = nullptr;
@@ -26,29 +44,42 @@ struct Chrome {
     fwdOn: bool = true;
     lastH: float = 0.0;
 
-    init(root: UI.Node*) => void {
+    init(root: UI.Node*, pen: C.Pen2D*) => void {
+        this.titleH = 36.0;
         root.style("display: flex; flex-direction: column;");          // ADAPT if the root should be wrapped in a panel instead
-        this.bar = root.row();
-        this.bar.style("padding: 6px; gap: 6px; background-color: #2a2a33;");
-        this.back = this.bar.button("<");
-        this.fwd = this.bar.button(">");
-        this.reload = this.bar.button("R");
+        // box() + inline styles: inline survives ui.clearCss() on navigation and beats page CSS
+        this.bar = root.box();
+        this.bar.style("display: flex; align-items: center; gap: 8px; padding: 8px; flex-shrink: 0; background-color: #161923; border-bottom: 1px solid #2a2f40;");
+        let nav: UI.Node* = this.bar.box();
+        nav.style("display: flex; align-items: center; gap: 4px; flex-shrink: 0;");
+        this.back = nav.button("");
+        this.fwd = nav.button("");
+        this.reload = nav.button("");
+        this.back.style("width: 32px; height: 32px; padding: 0px; border-radius: 7px;");
+        this.fwd.style("width: 32px; height: 32px; padding: 0px; border-radius: 7px;");
+        this.reload.style("width: 32px; height: 32px; padding: 0px; border-radius: 7px;");
+        icon(this.back, pen, "M10 3 5 8l5 5");
+        icon(this.fwd, pen, "M6 3l5 5-5 5");
+        icon(this.reload, pen, "M13 8a5 5 0 1 1-1.5-3.5M13 2v3h-3");
         this.addr = this.bar.input();
-        this.addr.grow = 1.0;
-        this.inspect = this.bar.button("Inspect");
+        this.addr.setAttr("placeholder", "Enter an address");
+        this.addr.style("flex-grow: 1; min-width: 0px; height: 32px; border-radius: 7px;");
+        this.inspect = this.bar.button("");
+        icon(this.inspect, pen, "M6 4 2 8l4 4M10 4l4 4-4 4");
+        this.inspect.style("width: 32px; height: 32px; padding: 0px; flex-shrink: 0; border-radius: 7px;");
         this.progress = root.progress(0.0);
         this.progress.setAttr("hidden", "hidden");
         this.page = root.box();
         this.page.style("overflow: auto; position: relative;");   // positioned: page-level position:absolute boxes (e.g. a site header) resolve against the page, not the whole window               // height is set by fit() every frame
         this.statusLbl = root.label("");
-        this.statusLbl.style("padding: 2px 8px; background-color: #2a2a33;");
+        this.statusLbl.style("padding: 4px 8px; flex-shrink: 0; color: #9a9ab0; background-color: #161923; border-top: 1px solid #2a2f40;");
     }
 
     // Page height = window height - toolbar - progress (when shown) - status line. Call every frame BEFORE ui.frame()
     // (and from the resize redraw) so a resize lays out at once. Bar/status heights come from the previous layout.
     fit(win: C.Win*) => void {
         let wh: float = win.height() as float;
-        let used: float = this.bar.box.h + this.statusLbl.box.h;
+        let used: float = this.titleH + this.bar.box.h + this.statusLbl.box.h;
         if (this.progShown) used = used + this.progress.box.h;
         let h: float = wh - used;
         if (h < 60.0) h = 60.0;
@@ -70,7 +101,7 @@ struct Chrome {
         if (b.url != nullptr && this.shown != b.url) {
             this.shown = b.url;
             this.addr.setValue(b.url);
-            win.setTitle(U.cat("OmogiBrowser - ", b.title()));
+            win.setTitle(U.cat("oms browser - ", b.title()));
         }
         if (this.lastStatus != b.status) { this.lastStatus = b.status; this.statusLbl.setText(b.status); }
 
